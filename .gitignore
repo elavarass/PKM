@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Environment & Vercel
+.env
+.env.local
+.env.*.local
+.vercel/
+
+# SQLite transient journal files (pkm.db itself is intentionally tracked)
+*.db-wal
+*.db-shm
+*.db-journal
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
