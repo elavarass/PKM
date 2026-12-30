@@ -76,7 +76,27 @@ This repo is configured for zero-dependency deployment on Vercel:
 2. Deploy with the default settings.
 3. Optional: set the `PKM_DB_PATH` environment variable if you want to override the SQLite file path.
 
-> **Important note on SQLite persistence:** Vercel serverless functions have an ephemeral filesystem. When `VERCEL` is set, this app copies the bundled `pkm.db` into `/tmp/pkm.db` on cold start (or seeds sample data if `pkm.db` is missing). Reads work immediately, and edits persist while the serverless instance stays warm, **but writes in `/tmp` reset on cold starts/redeploys and are not shared across instances**. Use **Export Full JSON** / **Export Markdown ZIP** for backups, or switch to a hosted database (e.g. Turso/libSQL or Postgres) for permanent multi-session cloud writes.
+### Persistent Storage on Vercel (Turso / Cloud SQLite — Recommended)
+
+Vercel serverless functions have an isolated, ephemeral `/tmp` filesystem. Without a cloud database, creating or editing notes can disappear or return `404` when Vercel routes follow-up requests to a different serverless instance or cold starts.
+
+This app includes a **zero-dependency Turso (libSQL) HTTP adapter** (`turso.py`):
+
+1. Create a free database at [turso.tech](https://turso.tech/) and copy its **Database URL** (`libsql://...`) and **Auth Token**.
+2. In your Vercel project → **Settings → Environment Variables**, add:
+   - `TURSO_DATABASE_URL` = your Turso database URL
+   - `TURSO_AUTH_TOKEN` = your Turso auth token
+3. Redeploy on Vercel.
+
+On the first request to an empty Turso database, the app automatically creates the schema and **migrates all data from the bundled `pkm.db`** (folders, notes, tags, links, tasks, bookmarks, flashcards, templates, versions, and settings). You can also run the migration manually:
+
+```powershell
+$env:TURSO_DATABASE_URL="libsql://your-db.turso.io"
+$env:TURSO_AUTH_TOKEN="your-token"
+python3.15 scripts/migrate_to_turso.py
+```
+
+Without Turso env vars set, the app falls back to copying `pkm.db` into `/tmp/pkm.db` (single-instance ephemeral mode only). You can verify which backend is active via `GET /api/db/info` (`"backend": "turso"` or `"sqlite"`).
 
 ## Running Tests
 

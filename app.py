@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from db import PKMDatabase, resolve_db_path
+from db import DEFAULT_DB_PATH, PKMDatabase, resolve_db_path
 
 STATIC_DIR = Path(__file__).resolve().parent / "public"
 
@@ -33,10 +33,13 @@ def get_serverless_db() -> PKMDatabase:
         return _SERVERLESS_DB
     with _SERVERLESS_DB_LOCK:
         if _SERVERLESS_DB is None:
-            db = PKMDatabase(resolve_db_path())
+            db = PKMDatabase()
             info = db.get_db_info()
             if info.get("tables", {}).get("notes", 0) == 0:
-                db.seed_sample_data()
+                if db.is_turso and Path(DEFAULT_DB_PATH).is_file():
+                    db.migrate_from_sqlite(DEFAULT_DB_PATH)
+                else:
+                    db.seed_sample_data()
             _SERVERLESS_DB = db
     return _SERVERLESS_DB
 
@@ -110,7 +113,11 @@ class PKMRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"error": message}, status=status)
 
     def _read_json(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or 0)
+        raw_len = self.headers.get("Content-Length")
+        try:
+            length = int(raw_len) if raw_len else 0
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
         if length <= 0:
             return {}
         if length > 20 * 1024 * 1024:
@@ -595,10 +602,10 @@ class PKMRequestHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     default_db = resolve_db_path()
-    parser = argparse.ArgumentParser(description="PKM — Personal Knowledge Management Web App (SQLite)")
+    parser = argparse.ArgumentParser(description="PKM — Personal Knowledge Management Web App (SQLite / Turso)")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
-    parser.add_argument("--db", default=default_db, help=f"SQLite DB path (default: {default_db})")
+    parser.add_argument("--db", default=None, help=f"SQLite DB path (default: {default_db}, or Turso when env vars are set)")
     parser.add_argument("--seed", action="store_true", help="Seed sample notes if database is empty")
     parser.add_argument("--open", dest="open_browser", action="store_true", help="Open browser automatically")
     args = parser.parse_args()

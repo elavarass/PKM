@@ -12,8 +12,8 @@
   ],
   "functions": {
     "api/index.py": {
-      "includeFiles": "{app.py,db.py,pkm.db}",
-      "excludeFiles": "{tests/**,public/**}"
+      "includeFiles": "{app.py,db.py,turso.py,pkm.db}",
+      "excludeFiles": "{tests/**,public/**,scripts/**}"
     }
   }
 }

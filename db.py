@@ -23,11 +23,17 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from turso import TursoConnection, get_turso_config, is_turso_configured
+
 DEFAULT_DB_PATH = str(Path(__file__).resolve().parent / "pkm.db")
 
 
+def _is_serverless_env() -> bool:
+    return bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+
+
 def resolve_db_path(explicit_path: Optional[str] = None) -> str:
-    """Resolve SQLite DB path for local and Vercel serverless environments."""
+    """Resolve SQLite DB path for local and serverless environments."""
     if explicit_path:
         return str(explicit_path)
 
@@ -35,7 +41,8 @@ def resolve_db_path(explicit_path: Optional[str] = None) -> str:
     if env_path:
         return env_path
 
-    if os.environ.get("VERCEL"):
+    default_parent = Path(DEFAULT_DB_PATH).parent
+    if _is_serverless_env() or not os.access(default_parent, os.W_OK):
         tmp_path = Path("/tmp/pkm.db")
         if not tmp_path.exists():
             seed_path = Path(DEFAULT_DB_PATH)
@@ -217,19 +224,50 @@ def toggle_markdown_task_line(content: str, line_index: int, done: bool) -> Tupl
 
 
 class PKMDatabase:
-    def __init__(self, db_path: str = DEFAULT_DB_PATH) -> None:
-        self.db_path = str(db_path)
-        if self.db_path != ":memory:":
-            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: Optional[str] = None, use_turso: Optional[bool] = None) -> None:
+        if use_turso is True:
+            cfg = get_turso_config()
+            if not cfg:
+                raise RuntimeError("TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be set when use_turso=True")
+            self.is_turso = True
+            self._turso_url, self._turso_token = cfg
+            self.db_path = f"turso:{self._turso_url}"
+        elif use_turso is None and db_path is None and is_turso_configured():
+            cfg = get_turso_config()
+            assert cfg is not None
+            self.is_turso = True
+            self._turso_url, self._turso_token = cfg
+            self.db_path = f"turso:{self._turso_url}"
+        else:
+            self.is_turso = False
+            self._turso_url = ""
+            self._turso_token = ""
+            self.db_path = str(db_path if db_path is not None else resolve_db_path())
+            if self.db_path != ":memory:":
+                Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._fts_enabled = True
         self.init_schema()
 
     @contextlib.contextmanager
     def connect(self):
+        if self.is_turso:
+            conn: Any = TursoConnection(self._turso_url, self._turso_token)
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+            return
+
         conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         if self.db_path != ":memory:":
-            conn.execute("PRAGMA journal_mode = WAL")
+            mode = "DELETE" if _is_serverless_env() else "WAL"
+            conn.execute(f"PRAGMA journal_mode = {mode}")
             conn.execute("PRAGMA synchronous = NORMAL")
         try:
             yield conn
@@ -281,14 +319,6 @@ class PKMDatabase:
                 CREATE INDEX IF NOT EXISTS idx_notes_status ON notes(status);
                 CREATE INDEX IF NOT EXISTS idx_notes_daily ON notes(daily_date);
                 CREATE INDEX IF NOT EXISTS idx_notes_trashed ON notes(is_trashed, is_archived);
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
-                    title,
-                    content,
-                    summary,
-                    tags_text,
-                    tokenize='unicode61 remove_diacritics 2'
-                );
 
                 CREATE TABLE IF NOT EXISTS tags (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -420,17 +450,11 @@ class PKMDatabase:
             )
             self._ensure_default_settings(conn)
             self._ensure_builtin_templates(conn)
-            # Check if FTS5 table needs content column migration (use standard searchable content table if empty)
-            # We store searchable text in notes_fts using content=''? Wait: snippet()/bm25() require content!
-            # Recreate notes_fts with stored content if it was created as content=''.
-            row = conn.execute(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name='notes_fts'"
-            ).fetchone()
-            if row and "content=''" in (row["sql"] or ""):
-                conn.execute("DROP TABLE notes_fts")
+            # Initialize FTS5 separately so engines without FTS5 fall back to LIKE search cleanly.
+            try:
                 conn.execute(
                     """
-                    CREATE VIRTUAL TABLE notes_fts USING fts5(
+                    CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
                         title,
                         content,
                         summary,
@@ -439,7 +463,26 @@ class PKMDatabase:
                     )
                     """
                 )
-                self._rebuild_fts_conn(conn)
+                row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='notes_fts'"
+                ).fetchone()
+                if row and "content=''" in (row["sql"] or ""):
+                    conn.execute("DROP TABLE notes_fts")
+                    conn.execute(
+                        """
+                        CREATE VIRTUAL TABLE notes_fts USING fts5(
+                            title,
+                            content,
+                            summary,
+                            tags_text,
+                            tokenize='unicode61 remove_diacritics 2'
+                        )
+                        """
+                    )
+                    self._rebuild_fts_conn(conn)
+                self._fts_enabled = True
+            except sqlite3.OperationalError:
+                self._fts_enabled = False
 
     def _ensure_default_settings(self, conn: sqlite3.Connection) -> None:
         defaults = {
@@ -543,34 +586,53 @@ class PKMDatabase:
         )
         return int(cur.lastrowid)
 
-    def _sync_note_fts(self, conn: sqlite3.Connection, note_id: int) -> None:
-        conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (note_id,))
-        row = conn.execute(
-            "SELECT id, title, content, summary, is_trashed FROM notes WHERE id = ?",
-            (note_id,),
-        ).fetchone()
-        if not row or row["is_trashed"]:
+    def _delete_note_fts(self, conn: Any, note_id: int) -> None:
+        if not self._fts_enabled:
             return
-        tag_rows = conn.execute(
-            """
-            SELECT t.name FROM tags t
-            JOIN note_tags nt ON nt.tag_id = t.id
-            WHERE nt.note_id = ?
-            """,
-            (note_id,),
-        ).fetchall()
-        tags_text = " ".join(r["name"] for r in tag_rows)
-        conn.execute(
-            "INSERT INTO notes_fts (rowid, title, content, summary, tags_text) VALUES (?, ?, ?, ?, ?)",
-            (note_id, row["title"], row["content"], row["summary"], tags_text),
-        )
+        try:
+            conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (note_id,))
+        except sqlite3.OperationalError:
+            self._fts_enabled = False
 
-    def _rebuild_fts_conn(self, conn: sqlite3.Connection) -> int:
-        conn.execute("DELETE FROM notes_fts")
-        rows = conn.execute("SELECT id FROM notes WHERE is_trashed = 0").fetchall()
-        for r in rows:
-            self._sync_note_fts(conn, int(r["id"]))
-        return len(rows)
+    def _sync_note_fts(self, conn: Any, note_id: int) -> None:
+        if not self._fts_enabled:
+            return
+        try:
+            conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (note_id,))
+            row = conn.execute(
+                "SELECT id, title, content, summary, is_trashed FROM notes WHERE id = ?",
+                (note_id,),
+            ).fetchone()
+            if not row or row["is_trashed"]:
+                return
+            tag_rows = conn.execute(
+                """
+                SELECT t.name FROM tags t
+                JOIN note_tags nt ON nt.tag_id = t.id
+                WHERE nt.note_id = ?
+                """,
+                (note_id,),
+            ).fetchall()
+            tags_text = " ".join(r["name"] for r in tag_rows)
+            conn.execute(
+                "INSERT INTO notes_fts (rowid, title, content, summary, tags_text) VALUES (?, ?, ?, ?, ?)",
+                (note_id, row["title"], row["content"], row["summary"], tags_text),
+            )
+        except sqlite3.OperationalError:
+            self._fts_enabled = False
+
+    def _rebuild_fts_conn(self, conn: Any) -> int:
+        if not self._fts_enabled:
+            return 0
+        try:
+            conn.execute("DELETE FROM notes_fts")
+            rows = conn.execute("SELECT id FROM notes WHERE is_trashed = 0").fetchall()
+            for r in rows:
+                self._sync_note_fts(conn, int(r["id"]))
+            return len(rows)
+        except sqlite3.OperationalError:
+            self._fts_enabled = False
+            return 0
 
     def _sync_note_tags(
         self,
@@ -905,27 +967,32 @@ class PKMDatabase:
         snippets: Dict[int, str] = {}
         with self.connect() as conn:
             if q and q.strip():
-                fts_q = self._build_fts_query(q.strip())
-                try:
-                    fts_rows = conn.execute(
-                        """
-                        SELECT rowid, bm25(notes_fts, 10.0, 2.0, 4.0, 6.0) AS score,
-                               snippet(notes_fts, 1, '<mark>', '</mark>', '…', 18) AS snip
-                        FROM notes_fts
-                        WHERE notes_fts MATCH ?
-                        ORDER BY score ASC
-                        LIMIT 300
-                        """,
-                        (fts_q,),
-                    ).fetchall()
-                    match_ids = [int(r["rowid"]) for r in fts_rows]
-                    snippets = {int(r["rowid"]): r["snip"] for r in fts_rows}
-                    if not match_ids:
-                        return {"items": [], "total": 0}
-                    placeholders = ",".join("?" for _ in match_ids)
-                    where.append(f"n.id IN ({placeholders})")
-                    params.extend(match_ids)
-                except sqlite3.OperationalError:
+                used_fts = False
+                if self._fts_enabled:
+                    fts_q = self._build_fts_query(q.strip())
+                    try:
+                        fts_rows = conn.execute(
+                            """
+                            SELECT rowid, bm25(notes_fts, 10.0, 2.0, 4.0, 6.0) AS score,
+                                   snippet(notes_fts, 1, '<mark>', '</mark>', '…', 18) AS snip
+                            FROM notes_fts
+                            WHERE notes_fts MATCH ?
+                            ORDER BY score ASC
+                            LIMIT 300
+                            """,
+                            (fts_q,),
+                        ).fetchall()
+                        match_ids = [int(r["rowid"]) for r in fts_rows]
+                        snippets = {int(r["rowid"]): r["snip"] for r in fts_rows}
+                        used_fts = True
+                        if not match_ids:
+                            return {"items": [], "total": 0}
+                        placeholders = ",".join("?" for _ in match_ids)
+                        where.append(f"n.id IN ({placeholders})")
+                        params.extend(match_ids)
+                    except sqlite3.OperationalError:
+                        used_fts = False
+                if not used_fts:
                     like = f"%{q.strip()}%"
                     where.append("(n.title LIKE ? OR n.content LIKE ?)")
                     params.extend([like, like])
@@ -1189,7 +1256,7 @@ class PKMDatabase:
             if not row:
                 return False
             if permanent or row["is_trashed"]:
-                conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (note_id,))
+                self._delete_note_fts(conn, note_id)
                 conn.execute("UPDATE note_links SET target_note_id = NULL WHERE target_note_id = ?", (note_id,))
                 conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
                 conn.execute("DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM note_tags)")
@@ -1198,7 +1265,7 @@ class PKMDatabase:
                     "UPDATE notes SET is_trashed = 1, is_pinned = 0, trashed_at = ?, updated_at = ? WHERE id = ?",
                     (utc_now(), utc_now(), note_id),
                 )
-                conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (note_id,))
+                self._delete_note_fts(conn, note_id)
                 conn.execute("DELETE FROM tasks WHERE note_id = ? AND source = 'note'", (note_id,))
                 conn.execute("UPDATE note_links SET target_note_id = NULL WHERE target_note_id = ?", (note_id,))
             return True
@@ -1207,7 +1274,7 @@ class PKMDatabase:
         with self.connect() as conn:
             rows = conn.execute("SELECT id FROM notes WHERE is_trashed = 1").fetchall()
             for r in rows:
-                conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (int(r["id"]),))
+                self._delete_note_fts(conn, int(r["id"]))
             cur = conn.execute("DELETE FROM notes WHERE is_trashed = 1")
             conn.execute("DELETE FROM tags WHERE id NOT IN (SELECT DISTINCT tag_id FROM note_tags)")
             return cur.rowcount
@@ -2188,15 +2255,21 @@ class PKMDatabase:
         return self.get_settings()
 
     def get_db_info(self) -> Dict[str, Any]:
-        size_bytes = os.path.getsize(self.db_path) if self.db_path != ":memory:" and os.path.exists(self.db_path) else 0
+        size_bytes = (
+            os.path.getsize(self.db_path)
+            if not self.is_turso and self.db_path != ":memory:" and os.path.exists(self.db_path)
+            else 0
+        )
         with self.connect() as conn:
             tables = {}
             for tbl in ("folders", "notes", "tags", "note_links", "note_versions", "templates", "tasks", "bookmarks", "flashcards", "review_logs"):
                 tables[tbl] = int(conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()["c"])
             return {
+                "backend": "turso" if self.is_turso else "sqlite",
                 "db_path": self.db_path,
                 "size_bytes": size_bytes,
-                "sqlite_version": sqlite3.sqlite_version,
+                "fts_enabled": self._fts_enabled,
+                "sqlite_version": "turso-http" if self.is_turso else sqlite3.sqlite_version,
                 "tables": tables,
             }
 
@@ -2209,9 +2282,60 @@ class PKMDatabase:
                 if not r["is_trashed"]:
                     self._sync_note_links(conn, int(r["id"]), r["content"])
                     self._sync_note_tasks(conn, int(r["id"]), r["content"], 0)
-            if self.db_path != ":memory:":
+            if not self.is_turso and self.db_path != ":memory:":
                 conn.execute("VACUUM")
             return {"indexed_notes": indexed, "status": "ok"}
+
+    def migrate_from_sqlite(self, source_sqlite_path: str) -> Dict[str, int]:
+        """Copy all rows from a local SQLite database file into this database (idempotent)."""
+        src = sqlite3.connect(source_sqlite_path)
+        src.row_factory = sqlite3.Row
+        table_order = (
+            "folders",
+            "notes",
+            "tags",
+            "note_tags",
+            "note_links",
+            "note_versions",
+            "templates",
+            "tasks",
+            "bookmarks",
+            "flashcards",
+            "review_logs",
+            "activity_log",
+            "settings",
+        )
+        counts: Dict[str, int] = {}
+        try:
+            statements: List[Tuple[str, Sequence[Any]]] = []
+            for table in table_order:
+                exists = src.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+                ).fetchone()
+                if not exists:
+                    continue
+                rows = src.execute(f"SELECT * FROM {table}").fetchall()
+                counts[table] = len(rows)
+                if not rows:
+                    continue
+                cols = rows[0].keys()
+                col_list = ", ".join(cols)
+                placeholders = ", ".join("?" for _ in cols)
+                verb = "INSERT OR REPLACE" if table == "settings" else "INSERT OR IGNORE"
+                sql = f"{verb} INTO {table} ({col_list}) VALUES ({placeholders})"
+                for r in rows:
+                    statements.append((sql, tuple(r[c] for c in cols)))
+
+            with self.connect() as conn:
+                if hasattr(conn, "execute_batch"):
+                    conn.execute_batch(statements)
+                else:
+                    for sql, params in statements:
+                        conn.execute(sql, params)
+                self._rebuild_fts_conn(conn)
+            return counts
+        finally:
+            src.close()
 
     # ------------------------------------------------------------------
     # Export / Import
